@@ -2,7 +2,7 @@
 
 一张常驻 Mac 桌面的日笺。按下 **⌥ 空格** 记下安排和灵感，按 **Esc** 收起。每天按北京时间换页，原文保留为普通 Markdown 文件。
 
-**v1.1** · macOS 15+ · SwiftUI / AppKit · 中文界面
+**v1.2** · macOS 15+ · SwiftUI / AppKit · 中文界面
 
 ## 开始使用
 
@@ -36,10 +36,15 @@
 | 模式 | 连接方法 |
 | --- | --- |
 | ChatGPT | 安装 [Codex CLI](https://github.com/openai/codex)，点击浏览器登录。已有 CLI 登录可以直接检测。若未打开浏览器，在终端运行 `codex login`。可单独控制整理时的网页搜索。 |
+| Gemini | 安装 [官方 Antigravity CLI](https://antigravity.google/docs/install/?tab=cli) 后选择 Gemini，点击「浏览器登录」并完成 Google 授权。已有登录可直接「检测登录」。点击「读取模型」选择账号可用的 Gemini 模型，或保留自动选择。测试通过后保存。 |
 | API 密钥 | 从 OpenAI、Google Gemini、xAI Grok、Anthropic Claude 中选择，按界面链接获取自己的 API Key，填写账号可用的模型 ID。也可选择兼容 OpenAI Chat Completions 的 HTTPS Base URL（例如 `https://example.org/v1`）。 |
 | 纯本地 | 无需账号。不发起 AI 请求、网页搜索或天气更新。可以手动管理记忆与待办，查看既有报告，使用本地汇报。 |
 
 点击「测试连接」发送一条固定样例，确认模型能返回可解析的 JSON。测试本身可能产生费用。成功后点「保存」。切换服务商会重置自动整理开关，防止历史数据直接发送到新服务。开启 API 自动整理前先通过测试。预填模型可能因账号和地区而不可用，可以自行更改。API 模式不使用搜索工具，仅 Codex 模式提供网页检索。
+
+Gemini 账号模式使用未经修改的官方 agy CLI（本机验证版本 1.5.31）。支持 ~/.local/bin、/opt/homebrew/bin、/usr/local/bin。若浏览器未自动打开，在终端运行 `agy login`。账号和授权由官方 CLI 管理，使用 Antigravity 额度。随心记使用标准输入传递提示词，不读取 Google 令牌。CLI 可能保留会话、加载用户全局设置及扩展，处理敏感内容前请检查相关设置。此模式不提供联网调研。详见 [Google 条款](https://antigravity.google/terms) 和 [无界面模式说明](https://antigravity.google/docs/cli/headless/)。
+
+Claude 和 Grok 使用各自 API 密钥。随心记不收集 Claude.ai 登录信息，不转发个人订阅令牌。[Anthropic 使用说明](https://code.claude.com/docs/en/legal-and-compliance)
 
 API Key 按服务商保存到 macOS 钥匙串，自定义地址单独区分。留空可沿用已保存的密钥，点击删除并确认会立即移除本机副本。切换到纯本地不会删除密钥。API 额度与网页版会员分开，请在服务商控制台核实。自定义接口需要可信的 HTTPS 地址，不能在地址里填写凭据。
 

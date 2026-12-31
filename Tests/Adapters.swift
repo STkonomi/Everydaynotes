@@ -2,6 +2,16 @@ import Foundation
 
 func checkAdapters() throws {
   let sample = #"{"report":"OK","tasks":[],"memories":[]}"#
+  let envelope =
+    #"{"event":"result","result":{"status":"SUCCESS","structured_output":{"report":"OK","tasks":[],"memories":[]}}}"#
+  let answer = try Antigravity.decode(Data(envelope.utf8))
+  precondition(
+    answer.report == "OK" && Antigravity.valid("gemini-test") && !Antigravity.valid("other-model"))
+  let legacy = try JSONDecoder().decode(
+    AIConfig.self,
+    from: Data(
+      #"{"mode":"ChatGPT","provider":"OpenAI · GPT","models":{},"base":"","web":true}"#.utf8))
+  precondition(legacy.mode == .codex && legacy.agyModel == nil)
   let key = "synthetic-key"
   var cfg = AIConfig()
   cfg.mode = .api

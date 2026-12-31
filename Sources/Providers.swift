@@ -3,6 +3,7 @@ import Security
 
 enum Mode: String, Codable, CaseIterable {
   case codex = "ChatGPT"
+  case agy = "Gemini"
   case api = "API 密钥"
   case local = "纯本地"
 }
@@ -46,6 +47,7 @@ struct AIProblem: LocalizedError {
 }
 struct AIConfig: Codable, Equatable {
   var mode: Mode = .local
+  var agyModel: String?
   var provider: Provider = .openai
   var models = [String: String]()
   var base = ""
@@ -57,6 +59,7 @@ struct AIConfig: Codable, Equatable {
   var label: String {
     switch mode {
     case .codex: return "Codex"
+    case .agy: return "Gemini"
     case .local: return "纯本地"
     case .api: return provider.rawValue.components(separatedBy: " · ").last ?? "API"
     }
@@ -247,6 +250,8 @@ enum Assistant {
     let raw: String
     switch config.mode {
     case .local: throw AIProblem("纯本地模式不发送笔记")
+    case .agy:
+      return try await Task.detached { try Antigravity.run(prompt, model: config.agyModel) }.value
     case .codex:
       raw = try await Task.detached {
         _ = try login()

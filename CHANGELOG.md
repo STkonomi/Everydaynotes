@@ -1,3 +1,9 @@
+# 随心记 1.2
+
+- 新增 Gemini 账号模式，使用官方 Antigravity CLI 完成登录检测、模型读取与结构化整理。
+- 切换模式后需重新选择是否自动整理。首次启用 Gemini 需先通过固定样例测试。
+- 保留 Gemini API、Claude API、Grok API 与已有的 ChatGPT 和纯本地模式。
+
 # 随心记 1.1
 
 - 首次启动引导和 AI 设置中心，提供 Codex 登录检测、固定样例测试和错误提示。

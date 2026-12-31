@@ -3,12 +3,15 @@ import SwiftUI
 
 extension Book {
   func checkLogin() {
-    guard ai.mode == .codex else { return }
+    guard ai.mode == .codex || ai.mode == .agy else { return }
+    let mode = ai.mode
     Task {
       let state = await Task.detached {
-        do { return try Assistant.login() } catch { return AIProblem.description(error) }
+        do { return try mode == .agy ? Antigravity.login() : Assistant.login() } catch {
+          return AIProblem.description(error)
+        }
       }.value
-      if ai.mode == .codex && health.isEmpty {
+      if ai.mode == mode && health.isEmpty {
         health = state
         if !state.contains("已登录") { issue = state }
       }
@@ -41,6 +44,7 @@ struct AISettings: View {
   @State var passed = false
   @State var failed = false
   @State var deleting = false
+  @State var available = [String]()
   @State var loginProcess: Process?
   init(b: Book) {
     self.b = b
@@ -79,13 +83,19 @@ struct AISettings: View {
     testing = true
     Task {
       defer { testing = false }
-      do { result = try await Task.detached { try Assistant.login() }.value + " · 可测试连接" } catch {
+      do {
+        if c.mode == .agy {
+          result = try await Task.detached { try Antigravity.login() }.value
+        } else {
+          result = try await Task.detached { try Assistant.login() }.value + " · 可测试连接"
+        }
+      } catch {
         reportError(error)
       }
     }
   }
   func login() {
-    guard let cli = Assistant.cli else { return }
+    guard let cli = c.mode == .agy ? Antigravity.cli : Assistant.cli else { return }
     reset()
     let p = Process()
     p.executableURL = URL(fileURLWithPath: cli)
@@ -104,11 +114,16 @@ struct AISettings: View {
     do {
       try p.run()
       loginProcess = p
-      result = "请在浏览器完成登录。若未打开，请在终端运行 codex login。"
+      result =
+        c.mode == .agy
+        ? "请在浏览器登录 Google。若未打开，在终端运行 agy login。" : "请在浏览器完成登录。若未打开，请在终端运行 codex login。"
     } catch { reportError(error) }
   }
   func save() {
     do {
+      if c.mode == .agy && !passed && (c != b.ai || (automatic && !b.auto)) {
+        throw AIProblem("请先测试 Gemini 连接，再保存。")
+      }
       if c.mode == .api {
         _ = try c.endpoint()
         if automatic && !passed && (c != b.ai || !key.isEmpty || !b.auto) {
@@ -123,6 +138,42 @@ struct AISettings: View {
       }
       try b.applyAI(c, automatic, passed)
     } catch { reportError(error) }
+  }
+  var geminiPane: some View {
+    VStack(alignment: .leading, spacing: 9) {
+      Text("通过 Antigravity 登录 Google").bold()
+      if let cli = Antigravity.cli {
+        Text(cli).font(.caption.monospaced()).textSelection(.enabled)
+        HStack {
+          Button("浏览器登录") { login() }
+          Button("检测登录") { inspect() }
+          Button("读取模型") {
+            reset()
+            testing = true
+            Task {
+              defer { testing = false }
+              do {
+                available = try await Task.detached { try Antigravity.models() }.value
+                result = "已读取 " + String(available.count) + " 个 Gemini 模型"
+              } catch { reportError(error) }
+            }
+          }
+        }
+        Picker("模型", selection: $c.agyModel) {
+          Text("自动选择可用 Gemini").tag(String?.none)
+          ForEach(Array(Set(available + [c.agyModel].compactMap { $0 })).sorted(), id: \.self) {
+            id in Text(id).tag(Optional(id))
+          }
+        }
+        Text("仅使用本机官方 CLI。占用 Antigravity 额度，可能保留会话记录。此模式不提供网页调研。").font(.caption).foregroundStyle(
+          .secondary)
+      } else {
+        Text("未检测到 agy，需单独安装官方 CLI。安装后重新打开设置。")
+      }
+      Link(
+        "Antigravity CLI 安装与登录 ↗",
+        destination: URL(string: "https://antigravity.google/docs/install/?tab=cli")!)
+    }
   }
   var codexPane: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -185,7 +236,7 @@ struct AISettings: View {
           Label("仅保存在这台 Mac", systemImage: "internaldrive").font(.headline)
           Text("停止 AI 请求、联网搜索和天气更新。仍可写随记、管理待办与记忆、查看已有报告和本地汇报。桌面文件夹可能由系统同步。")
         } else {
-          if c.mode == .codex { codexPane } else { apiPane }
+          if c.mode == .codex { codexPane } else if c.mode == .agy { geminiPane } else { apiPane }
           Divider()
           Toggle("停笔 10 分钟后自动整理", isOn: $automatic)
           Text("整理会向所选服务发送笔记、相关记忆、待办和历史摘要。开启自动整理还会补处理旧笔记与手动待办。测试只发送固定样例，可能消耗额度。").font(.caption)
@@ -219,13 +270,14 @@ struct AISettings: View {
       .bordered
     ).tint(ink).foregroundColor(ink).background(Color(red: 1, green: 0.986, blue: 0.949))
       .environment(\.colorScheme, .light)
-      .onAppear { if c.mode == .codex && Assistant.cli != nil { inspect() } }
+      .onAppear { if c.mode == .agy || c.mode == .codex { inspect() } }
       .onChange(of: c.mode) { _, m in
         secret = ""
         automatic = false
         reset()
-        if m == .codex && Assistant.cli != nil { inspect() }
+        if m == .agy || m == .codex { inspect() }
       }
+      .onChange(of: c.agyModel) { _, _ in reset() }
       .onChange(of: c.provider) { _, _ in
         secret = ""
         automatic = false
