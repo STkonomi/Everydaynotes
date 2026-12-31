@@ -1,6 +1,8 @@
 import Foundation
+
 @main @MainActor struct Test {
   static func main() throws {
+    try checkAdapters()
     let u = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: u) }
     let md = MarkdownReport.page("| A | B |\n|---|---|\n| **one** | two |")
@@ -11,6 +13,12 @@ import Foundation
     layout.end = 0.7
     precondition(abs(layout.region(500, 110).1 - 250) < 0.1)
     let b = Book(u)
+    b.ai.mode = .local
+    b.process(true)
+    precondition(!b.busy && b.settingsOpen)
+    b.settingsOpen = false
+    b.refresh()
+    precondition(b.lastWeather == .distantPast)
     b.lastWeather = .distantFuture
     let d = "2024-01-01"
     let x = Extract(

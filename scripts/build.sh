@@ -4,9 +4,9 @@ cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=15.0
 app="build/随心记.app"
 mkdir -p build/cache
-args=(-import-objc-header Sources/Markdown.h -lcmark-gfm -parse-as-library -module-cache-path "$PWD/build/cache" Sources/Paper.swift)
+args=(-import-objc-header Sources/Markdown.h -lcmark-gfm -parse-as-library -module-cache-path "$PWD/build/cache" Sources/*.swift)
 if [[ ${1:-} == test ]]; then
-    xcrun swiftc -D TESTING "${args[@]}" Tests/Smoke.swift -o build/Smoke
+    xcrun swiftc -D TESTING "${args[@]}" Tests/*.swift -o build/Smoke
     build/Smoke
     exit
 fi
