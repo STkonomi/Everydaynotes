@@ -164,7 +164,9 @@ enum Assistant {
     guard p.terminationStatus == 0 else { throw AIProblem("Codex 未登录或登录已过期") }
     return result.localizedCaseInsensitiveContains("ChatGPT") ? "ChatGPT 已登录" : "Codex 已登录"
   }
-  static func request(_ config: AIConfig, _ key: String, _ prompt: String) throws -> URLRequest {
+  static func request(
+    _ config: AIConfig, _ key: String, _ prompt: String, schema schemaString: String = Extract.schema
+  ) throws -> URLRequest {
     let url = try config.endpoint()
     guard !key.isEmpty, !key.contains(where: { $0.isWhitespace || $0.isNewline }) else {
       throw AIProblem("请检查 API Key")
@@ -172,9 +174,9 @@ enum Assistant {
     var req = URLRequest(url: url, timeoutInterval: 120)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    let schema = try JSONSerialization.jsonObject(with: Data(Extract.schema.utf8))
+    let schema = try JSONSerialization.jsonObject(with: Data(schemaString.utf8))
     let message =
-      prompt + "\n必须仅输出符合下列 JSON Schema 的 JSON 对象，不要代码围栏。无联网工具，禁止声称已检索网页或虚构引用。\n" + Extract.schema
+      prompt + "\n必须仅输出符合下列 JSON Schema 的 JSON 对象，不要代码围栏。无联网工具，禁止声称已检索网页或虚构引用。\n" + schemaString
     let messages = [["role": "user", "content": message]]
     var body: Obj = ["model": config.model, "messages": messages]
     switch config.provider {
@@ -247,19 +249,32 @@ enum Assistant {
   static func run(_ config: AIConfig, _ prompt: String, web: Bool = false, secret: String = "")
     async throws -> Extract
   {
+    try await runStructured(
+      config, prompt, schema: Extract.schema, as: Extract.self, web: web, secret: secret)
+  }
+  static func runStructured<T: Decodable>(
+    _ config: AIConfig,
+    _ prompt: String,
+    schema: String,
+    as type: T.Type,
+    web: Bool = false,
+    secret: String = ""
+  ) async throws -> T {
     let raw: String
     switch config.mode {
     case .local: throw AIProblem("纯本地模式不发送笔记")
     case .agy:
-      return try await Task.detached { try Antigravity.run(prompt, model: config.agyModel) }.value
+      return try await Task.detached {
+        try Antigravity.runStructured(prompt, model: config.agyModel, schema: schema, as: type)
+      }.value
     case .codex:
       raw = try await Task.detached {
         _ = try login()
-        return try research(prompt, web && config.web)
+        return try research(prompt, web && config.web, schema: schema)
       }.value
     case .api:
       let key = try secret.isEmpty ? Vault.read(config.account) : secret
-      let req = try request(config, key, prompt)
+      let req = try request(config, key, prompt, schema: schema)
       let cfg = URLSessionConfiguration.ephemeral
       cfg.httpCookieStorage = nil
       cfg.urlCredentialStorage = nil
@@ -269,6 +284,6 @@ enum Assistant {
       let (data, response) = try await session.data(for: req)
       raw = try parse(config.provider, data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
-    return try JSONDecoder().decode(Extract.self, from: Data(raw.utf8))
+    return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
   }
 }

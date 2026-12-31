@@ -66,6 +66,10 @@ struct Entry: Identifiable, Codable {
   var done: String? = nil
   var due: String?, plan: [String]?, quote: String?, kind: String?, locked: Bool?, updated: String?,
     hint: String?
+  var projectId: String? = nil
+  var state: String? = nil
+  var supersededBy: String? = nil
+  var isSuperseded: Bool { state == "superseded" }
   var key: String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
   var dueDay: String { String((due ?? "").prefix(10)) }
   var sortKey: String { due.map { $0.count == 10 ? $0 + " 23:59" : $0 } ?? "9999-99-99" }
@@ -85,8 +89,11 @@ struct Ledger: Codable {
   var tasks = [Entry](), notes = [Entry](), briefs = [Entry]()
   var indexed = [String: String]()
   var ignored = Set<String>()
-  mutating func insert(_ s: String, _ date: String, _ task: Bool, _ manual: Bool = false) {
-    let e = Entry(text: s.trimmingCharacters(in: .whitespacesAndNewlines), date: date)
+  mutating func insert(
+    _ s: String, _ date: String, _ task: Bool, _ manual: Bool = false, kind: String? = nil
+  ) {
+    var e = Entry(text: s.trimmingCharacters(in: .whitespacesAndNewlines), date: date)
+    if !task, let kind, !kind.isEmpty { e.kind = kind }
     let token = date + (task ? "T" : "N") + e.key
     guard !e.key.isEmpty, manual || !ignored.contains(token) else { return }
     if task {
@@ -146,8 +153,10 @@ struct Ledger: Codable {
       return Set(zip(a, a.dropFirst()).map { String($0) + String($1) })
     }
     let q = grams(source)
-    let ranked = notes.filter { $0.date <= date }.map { ($0, grams($0.text).intersection(q).count) }
-      .sorted { $0.1 > $1.1 }
+    let ranked = notes.filter { $0.date <= date && !$0.isSuperseded }.map {
+      ($0, grams($0.text).intersection(q).count)
+    }
+    .sorted { $0.1 > $1.1 }
     let context = ranked.prefix(15).map { $0.0.date + " " + String($0.0.text.prefix(300)) }
     let pending = tasks.filter { $0.date <= date && $0.done == nil }.prefix(60).map { e in
       [e.id, e.date, e.deadline, String(e.text.prefix(200))].joined(separator: " ")
@@ -175,7 +184,9 @@ struct Ledger: Codable {
   }
 }
 
-func research(_ prompt: String, _ web: Bool = true) throws -> String {
+func research(_ prompt: String, _ web: Bool = true, schema schemaText: String = Extract.schema)
+  throws -> String
+{
   let p = Process()
   let input = Pipe()
   let out = Pipe()
@@ -193,7 +204,7 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
     p.arguments = p.arguments?.map { $0 == "web_search=\"live\"" ? "web_search=\"disabled\"" : $0 }
   }
   let schema = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
-  try Extract.schema.write(to: schema, atomically: true, encoding: .utf8)
+  try schemaText.write(to: schema, atomically: true, encoding: .utf8)
   defer { try? fm.removeItem(at: schema) }
   p.arguments!.insert(contentsOf: ["--output-schema", schema.path], at: p.arguments!.count - 1)
   p.currentDirectoryURL = fm.temporaryDirectory
@@ -240,9 +251,24 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
   @Published var busy = false
   @Published var tab = 0
   @Published var ledger = Ledger()
+  @Published var proactive = ProactiveStore()
+  @Published var proactiveEnabled =
+    defaults.object(forKey: "proactiveEnabled") as? Bool ?? true
+  {
+    didSet {
+      defaults.set(proactiveEnabled, forKey: "proactiveEnabled")
+      if proactiveEnabled { tick() }
+    }
+  }
+  @Published var proactiveBusy = false
+  @Published var proactiveStatus = ""
+  @Published var proactiveDrawerOpen = false
+  @Published var activeArtifactJob: WorkJob?
   var photos = Photos()
   @Published var photo: NSImage?
   @Published var loadingPhoto = false
+  @Published var pendingNoteImages = [PendingNoteImage]()
+  @Published var activeImage: NoteImageRef?
   @Published var draft = Layout()
   @Published var adjusting = false
   @Published var pinned = false
@@ -251,26 +277,30 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
     didSet { defaults.set(alerts, forKey: "alerts") }
   }
   var blocked = false
+  var proactiveBlocked = false
   var notify: ((String, String) -> Void)?
   var dirty = false, lastWeather = Date.distantPast, nextTry = Date.distantPast,
-    modified = Date.distantPast
+    nextProactiveTry = Date.distantPast, modified = Date.distantPast
   var timer: Timer?
+  var backgroundScheduler: NSBackgroundActivityScheduler?
   init(_ url: URL) {
     root = url
     load()
     restore()
+    restoreProactive()
   }
   func start() {
     updatePhoto()
     if ai.mode == .local { weather = "离线" }
     checkLogin()
+    setupProactiveLifecycle()
     tick()
     timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.tick() }
     }
     NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-    ) { [weak self] _ in Task { @MainActor in self?.tick() } }
+    ) { [weak self] _ in Task { @MainActor in self?.handleWakeUp() } }
   }
   func file(_ d: String) -> URL { root.appendingPathComponent(d + ".md") }
   func result(_ d: String) -> URL { reports.appendingPathComponent(d + ".md") }
@@ -316,10 +346,16 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
       tab = 0
       load()
       updatePhoto()
+      refreshLocalFollowUps()
     }
     if ai.mode != .local && now.timeIntervalSince(lastWeather) > 1800 { refresh() }
     if error.isEmpty { brief(now) }
     if ai.mode != .local && !settingsOpen && auto && now >= nextTry { process(false) }
+    if ai.mode != .local && !settingsOpen && auto && proactiveEnabled && !busy && !proactiveBusy
+      && now >= nextProactiveTry
+    {
+      runProactiveCycle(trigger: .idle)
+    }
   }
   func refresh() {
     guard ai.mode != .local else { return }
@@ -369,8 +405,11 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
         continue
       }
       let source = read(file(d))
-      if source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        if manual { status = "先写一点内容" }
+      let plainNote = NoteAssets.plainPreview(source).text
+      if plainNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if manual {
+          status = source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "先写一点内容" : "请补充文字说明后再整理"
+        }
         continue
       }
       let key = "<!-- source " + digest(source) + " -->"
@@ -389,13 +428,14 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
         tasks：提取需要做的实际行动，包括自然表达的约定、交付和跟进。排除已完成事项、纯设想和 AI 建议。title 简短明确，保留项目名，日期放到 due。quote 逐字复制当日原文连续片段。若更新已有任务，match 填历史待办对应 ID，其他填空字符串。历史待办仅在原文再次提及时才输出。
         以北京时间 \(d)（\(cn("EEEE",parseDue(d) ?? Date()))）为基准处理今天、明天、下周和跨年。when 为原文的截止时间短语，due 仅在明确有截止或交付期限时填 YYYY-MM-DD 或 YYYY-MM-DD HH:mm，禁止推测具体时刻。模糊时间保留 when，due 为空。会议时间、开始时间和期望安排不当成截止日，保留在标题。没有时间填两个空字符串。
         实际规划起点为当前北京时间 \(cn("yyyy-MM-dd HH:mm"))。记录日仅用于换算原文时间。计划不得安排过去的时间，逾期任务建议如何补救。多阶段或复杂事项必须给 plan，2 至 4 条具体简短、依次可执行的建议，包含第一步、关键产出和交付检查，按剩余时间合理安排，不编造承诺或独立子任务。简单行动 plan 为空数组。
-        \(ledger.recall(source,d))
+        \(proactive.projects.isEmpty ? ledger.recall(source, d) : proactive.buildProjectContext(for: source, ledger: ledger, date: d))
         历史整理：\(past)
         当日原文：\(source)
         """
       busy = true
       status = "正在整理 " + String(d.suffix(5))
       Task {
+        var didComplete = false
         do {
           let web = ai.mode == .codex && ai.web
           let request = web ? prompt : prompt + "\n本次没有搜索工具，不得声称已联网调研，不得虚构来源。"
@@ -418,6 +458,7 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
             if day == d { report = content }
             status =
               "已整理 · 待办 +\(ledger.tasks.count-before.tasks.count)  记忆 +\(ledger.notes.count-before.notes.count)"
+            didComplete = true
           } else {
             status = "等待整理新内容"
           }
@@ -428,6 +469,10 @@ func research(_ prompt: String, _ web: Bool = true) throws -> String {
           nextTry = Date().addingTimeInterval(1800)
         }
         busy = false
+        if didComplete && proactiveEnabled {
+          refreshLocalFollowUps()
+          runProactiveCycle(trigger: manual ? .manual : .idle)
+        }
       }
       return
     }
@@ -512,6 +557,7 @@ extension Book {
         l.tasks[i].done = e.done == nil ? day : nil
       }
     }
+    refreshLocalFollowUps()
   }
   func remove(_ e: Entry, _ task: Bool) {
     change { l in
@@ -541,6 +587,69 @@ extension Book {
     pinned.toggle()
     NSApp.windows.first { $0.title == "随心记" }?.level = pinned ? .floating : .normal
   }
+  var noteImages: [NoteImageRef] {
+    NoteAssets.extract(from: body, root: root)
+  }
+  func chooseNoteImages() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.image]
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    panel.message = "选择要插入今日随记的图片（也可直接粘贴截图或拖入）"
+    panel.prompt = "插入"
+    panel.level = .floating
+    guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+    importNoteURLs(panel.urls)
+  }
+  func importNoteURLs(_ urls: [URL]) {
+    let rootURL = root
+    let currentDay = day
+    status = "导入图片中…"
+    Task {
+      do {
+        let imported = try await Task.detached(priority: .userInitiated) {
+          var items = [PendingNoteImage]()
+          for url in urls {
+            let (rel, alt) = try NoteAssets.importFile(url, day: currentDay, root: rootURL)
+            items.append(PendingNoteImage(relativePath: rel, alt: alt))
+          }
+          return items
+        }.value
+        if !imported.isEmpty {
+          tab = 0
+          pendingNoteImages = imported
+          status = "已插入 \(imported.count) 张图片"
+        }
+      } catch {
+        status = "图片导入失败"
+      }
+    }
+  }
+  func importNoteImage(_ image: NSImage) {
+    let rootURL = root
+    let currentDay = day
+    status = "导入图片中…"
+    Task {
+      do {
+        let rel = try await Task.detached(priority: .userInitiated) {
+          try NoteAssets.importImage(image, day: currentDay, root: rootURL)
+        }.value
+        tab = 0
+        pendingNoteImages = [PendingNoteImage(relativePath: rel, alt: "截图")]
+        status = "已插入图片"
+      } catch {
+        status = "图片粘贴失败"
+      }
+    }
+  }
+  func removeNoteImage(_ ref: NoteImageRef) {
+    edit(NoteAssets.remove(ref, from: body))
+    status = "已移除图片"
+  }
+  func updateNoteImageAlt(_ ref: NoteImageRef, _ alt: String) {
+    edit(NoteAssets.updateAlt(ref, newAlt: alt, in: body))
+    status = "已更新图片备注"
+  }
 }
 struct DueEditor: View {
   @State var day: String
@@ -558,209 +667,64 @@ struct DueEditor: View {
   var valid: Bool { day.count == 10 && (!timed || clock.count == 5) && parseDue(value) != nil }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("截止日期 · 北京时间").bold()
       HStack {
-        TextField("YYYY-MM-DD", text: $day).frame(width: 122)
-        ForEach(0..<3, id: \.self) { i in
-          Button(["今天", "明天", "后天"][i]) {
-            day = cn("yyyy-MM-dd", Date().addingTimeInterval(Double(i) * 86400))
-          }
-        }
-      }
-      HStack {
-        Toggle("指定时间", isOn: $timed)
-        if timed {
-          TextField("HH:mm", text: $clock).frame(width: 72)
-          Text("24 小时制").font(.caption)
-        }
-      }
-      if !valid { Text("请检查日期 YYYY-MM-DD 和时间 HH:mm").font(.caption).foregroundColor(.red) }
-      HStack {
-        Button("清除") { set(nil) }
+        Text("截止期限")
+          .font(.system(size: 14.5, weight: .semibold, design: .serif))
         Spacer()
-        Button("保存") { if valid { set(value) } }.buttonStyle(.borderedProminent).disabled(!valid)
+        Text("北京时间")
+          .font(.system(size: 10.5))
+          .foregroundStyle(PaperPalette.inkFaint)
       }
-    }.textFieldStyle(.roundedBorder).buttonStyle(.bordered).padding().frame(width: 340)
-  }
-}
-struct TaskDetails: View {
-  @ObservedObject var b: Book
-  let e: Entry
-  @State var edit = false
-  @State var expanded = false
-  func set(_ value: String?) {
-    b.change { l in
-      if let i = l.tasks.firstIndex(where: { $0.id == e.id }) {
-        l.tasks[i].due = value
-        l.tasks[i].hint = nil
-        l.tasks[i].locked = true
-      }
-    }
-    edit = false
-  }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      Button {
-        edit = true
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "calendar")
-          Text((e.late(b.day) ? "逾期 · " : "") + e.deadline).fontWeight(.medium)
-        }.font(.caption).foregroundColor(e.late(b.day) ? .red : rust)
-      }.popover(isPresented: $edit) {
-        DueEditor(initial: e.due, set: set)
-      }
-      if e.plan == nil && e.done == nil && e.quote == nil {
-        Button("分析期限与步骤") { b.planTask(e) }.font(.caption).disabled(b.busy)
-      }
-      if let steps = e.plan, !steps.isEmpty {
-        Button {
-          expanded.toggle()
-        } label: {
-          Label(
-            "AI 规划参考 · " + String(steps.count) + " 步",
-            systemImage: expanded ? "chevron.down" : "chevron.right"
-          ).font(.caption.bold())
-        }
-        if expanded {
-          ForEach(steps.indices, id: \.self) { i in
-            Text(String(i + 1) + ". " + steps[i]).font(.callout).fixedSize(
-              horizontal: false, vertical: true
-            ).textSelection(.enabled)
-          }
-        }
-      }
-    }
-  }
-}
 
-struct Archive: View {
-  @ObservedObject var b: Book
-  @State var query = ""
-  @State var newText = ""
-  @State var completed = false
-  @State var pending: Entry?
-  var task: Bool { b.tab == 1 }
-  var items: [Entry] {
-    let list =
-      task
-      ? b.ledger.tasks.filter { ($0.done != nil) == completed }
-      : b.tab == 2 ? b.ledger.notes : b.ledger.briefs
-    return list.filter { e in
-      query.isEmpty
-        || [e.date, e.text, e.deadline, e.kind ?? "", e.quote ?? ""].joined()
-          .localizedCaseInsensitiveContains(query)
-    }
-  }
-  var grouped: [(String, [Entry])] {
-    if !task { return [("", items)] }
-    let groups = Dictionary(grouping: items) { e in
-      completed ? (e.done ?? "") : (e.dueDay.isEmpty ? "未定" : e.dueDay)
-    }
-    return groups.keys.sorted(by: { completed ? $0 > $1 : $0 < $1 }).map { key in
-      let rows = groups[key]!.sorted { $0.sortKey < $1.sortKey }
-      return (completed ? "完成于 " + key : rows[0].label(b.day), rows)
-    }
-  }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 6) {
+        ForEach([(0, "今天"), (1, "明天"), (2, "后天"), (7, "一周后")], id: \.0) { offset, title in
+          let target = cn("yyyy-MM-dd", Date().addingTimeInterval(Double(offset) * 86400))
+          let active = day == target
+          Button(title) { day = target }
+            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+            .foregroundStyle(active ? .white : ink)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5.5)
+            .background(
+              active ? ink : PaperPalette.well,
+              in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+        }
+      }
+
+      PaperField(placeholder: "YYYY-MM-DD", text: $day, icon: "calendar", monospace: true)
+
+      HStack(spacing: 10) {
+        Toggle(isOn: $timed) {
+          Text("具体时刻").font(.system(size: 12.5))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        Spacer()
+        if timed {
+          PaperField(placeholder: "HH:mm", text: $clock, monospace: true)
+            .frame(width: 96)
+        }
+      }
+
+      if !valid {
+        Text("请输入有效日期 YYYY-MM-DD 与时间 HH:mm")
+          .font(.system(size: 11))
+          .foregroundStyle(PaperPalette.danger)
+      }
+
+      PaperDivider()
+
       HStack {
-        TextField("搜索内容或日期", text: $query).textFieldStyle(.roundedBorder)
-        if task { Button(completed ? "回到待办" : "查看完成") { completed.toggle() }.foregroundStyle(rust) }
-        if b.tab == 3 { Button("生成汇报") { b.brief(Date(), manual: true) }.foregroundStyle(rust) }
+        PaperSecondaryButton(title: "清除期限", accent: PaperPalette.inkMuted) { set(nil) }
+        Spacer()
+        PaperPrimaryButton(title: "保存", disabled: !valid) { if valid { set(value) } }
       }
-      if b.tab != 3 {
-        Text(task ? "整理时自动提取 · 点 DDL 可修改期限" : "整理时自动积累项目、偏好、决定与想法").font(.caption).foregroundStyle(
-          .secondary)
-        HStack {
-          TextField(task ? "添加一件待办" : "记住一条信息", text: $newText).onSubmit(add)
-          Button(action: add) {
-            Image(systemName: "plus.circle.fill").font(.title3).foregroundStyle(rust)
-          }
-        }.padding(9).background(.white.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-      }
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 12) {
-          if items.isEmpty {
-            Text(
-              query.isEmpty
-                ? (task
-                  ? (completed ? "暂无已完成事项" : "没有待办。整理时会提取明确的任务。")
-                  : b.tab == 2 ? "在这里记录长期信息，或从每日整理中积累。" : "每天 09:00 和 18:00 有进展或待办时汇报。") : "未找到匹配记录"
-            ).foregroundStyle(.secondary).padding(.top, 14)
-          }
-          ForEach(grouped, id: \.0) { group in
-            if task {
-              HStack {
-                Text(group.0)
-                Spacer()
-                Text(String(group.1.count) + " 项")
-              }
-              .font(.caption.bold()).foregroundStyle(ink).padding(7).background(
-                ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            }
-            ForEach(group.1) { e in
-              HStack(alignment: .top, spacing: 9) {
-                if task {
-                  Button {
-                    b.complete(e)
-                  } label: {
-                    Image(systemName: e.done == nil ? "circle" : "checkmark.circle.fill").font(
-                      .title3
-                    ).foregroundStyle(rust)
-                  }.help("切换完成状态")
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                  Text(e.text).textSelection(.enabled).lineSpacing(3).fixedSize(
-                    horizontal: false, vertical: true)
-                  if task { TaskDetails(b: b, e: e) }
-                  if b.tab == 3 {
-                    Text(e.date).font(.caption).foregroundStyle(.secondary)
-                  } else {
-                    Text((e.quote == nil ? "手动" : (e.kind ?? "AI 提取")) + " · 记录于 " + e.date).font(
-                      .caption
-                    ).foregroundStyle(.secondary)
-                    if let q = e.quote {
-                      DisclosureGroup("查看原文") {
-                        Text(q).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                      }.font(.caption).foregroundStyle(.secondary)
-                    }
-                  }
-                }
-                Spacer()
-                if b.tab != 3 {
-                  Button {
-                    pending = e
-                  } label: {
-                    Image(systemName: "minus.circle").foregroundStyle(.secondary)
-                  }.help("移除")
-                }
-              }
-              Divider()
-            }
-          }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-      }
-    }.frame(maxWidth: .infinity, maxHeight: .infinity).alert(item: $pending) { e in
-      Alert(
-        title: Text("移除这条记录？"), message: Text("随记原文和历史汇报会保留。"),
-        primaryButton: .destructive(Text("移除")) { b.remove(e, task) },
-        secondaryButton: .cancel(Text("取消")))
     }
-  }
-  func add() {
-    guard !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-    if b.change({ $0.insert(newText, b.day, task, true) }) {
-      newText = ""
-      completed = false
-      query = ""
-      if task && b.auto { b.tick() }
-    }
+    .paperPopover(width: 300, padding: 15)
   }
 }
 
-let ink = Color(red: 0.17, green: 0.23, blue: 0.21)
-let rust = Color(red: 0.69, green: 0.29, blue: 0.16)
 struct PickerView: View {
   @ObservedObject var b: Book
   @State var query = ""
@@ -768,7 +732,7 @@ struct PickerView: View {
   @State var cities = [City.gz]
   @Environment(\.dismiss) var dismiss
   func search() {
-    guard !query.isEmpty else { return }
+    guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return }
     hint = "搜索中…"
     Task {
       do {
@@ -778,32 +742,81 @@ struct PickerView: View {
         ]
         let (data, _) = try await URLSession.shared.data(from: url.url!)
         cities = try JSONDecoder().decode(Places.self, from: data).results ?? []
-        hint = cities.isEmpty ? "未找到，试试拼音或英文" : "选择城市"
-      } catch { hint = "搜索失败，请重试" }
+        hint = cities.isEmpty ? "未找到匹配城市，可试试拼音或英文" : "点选城市"
+      } catch { hint = "搜索失败，请稍后重试" }
     }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 11) {
       HStack {
-        TextField("广州、北京、Tokyo", text: $query).onSubmit(search)
-        Button("搜索", action: search)
-      }
-      Text(hint).foregroundStyle(.secondary)
-      ForEach(cities) { c in
-        Button([c.name, c.admin1, c.country].compactMap { $0 }.joined(separator: "  ")) {
-          b.city = c
-          defaults.set(try? JSONEncoder().encode(c), forKey: "city")
+        VStack(alignment: .leading, spacing: 2) {
+          Text("城市天气")
+            .font(.system(size: 15, weight: .semibold, design: .serif))
+          Text(b.city.name + " · " + b.weather)
+            .font(.system(size: 11.5))
+            .foregroundStyle(PaperPalette.inkMuted)
+        }
+        Spacer()
+        PaperIconButton(systemName: "arrow.clockwise", helpText: "刷新天气") {
           b.refresh()
           dismiss()
-        }.buttonStyle(.plain)
+        }
       }
-      Divider()
-      Button("刷新天气") {
-        b.refresh()
-        dismiss()
+
+      HStack(spacing: 7) {
+        PaperField(placeholder: "广州、上海、Tokyo…", text: $query, icon: "magnifyingglass") {
+          search()
+        }
+        PaperSecondaryButton(title: "查找", accent: rust, fill: PaperPalette.rustSoft, action: search)
       }
-      Text("天气由 Open-Meteo 提供 · 日期始终按北京时间").font(.caption)
-    }.padding().frame(width: 310)
+
+      Text(hint)
+        .font(.system(size: 11))
+        .foregroundStyle(PaperPalette.inkFaint)
+
+      VStack(spacing: 4) {
+        ForEach(cities.prefix(6)) { c in
+          let active = c.id == b.city.id
+          Button {
+            b.city = c
+            defaults.set(try? JSONEncoder().encode(c), forKey: "city")
+            b.refresh()
+            dismiss()
+          } label: {
+            HStack(spacing: 8) {
+              Text(c.name)
+                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+              Text([c.admin1, c.country].compactMap { $0 }.joined(separator: " · "))
+                .font(.system(size: 11))
+                .foregroundStyle(PaperPalette.inkMuted)
+                .lineLimit(1)
+              Spacer()
+              if active {
+                Image(systemName: "checkmark")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(rust)
+              }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+              active ? PaperPalette.rustSoft : PaperPalette.cardSolid,
+              in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(active ? rust.opacity(0.25) : PaperPalette.lineSoft, lineWidth: 1)
+            )
+          }
+          .buttonStyle(.plain)
+        }
+      }
+
+      Text("Open-Meteo 提供 · 换页与日历始终按北京时间")
+        .font(.system(size: 10.5))
+        .foregroundStyle(PaperPalette.inkFaint)
+    }
+    .paperPopover(width: 304, padding: 15)
   }
 }
 struct Landscape: View {
@@ -1017,32 +1030,6 @@ extension Book {
     }
   }
 }
-struct BackgroundMenu: View {
-  @ObservedObject var b: Book
-  var body: some View {
-    let s = b.photos.settings
-    Menu("背景图片") {
-      if b.photo != nil {
-        Button("调整透明度与显示区域…") { b.adjust() }
-        Divider()
-      }
-      Button((s.mode == "default" ? "✓  " : "") + "默认山景") { b.setMode("default") }
-      Divider()
-      if s.fixed != nil {
-        Button((s.mode == "fixed" ? "✓  " : "") + "固定照片") { b.setMode("fixed") }
-      }
-      Button(s.fixed == nil ? "固定一张照片…" : "更换固定照片…") { b.choosePhotos(false) }
-      Divider()
-      if !s.album.isEmpty {
-        Button((s.mode == "daily" ? "✓  " : "") + "每日随机（" + String(s.album.count) + " 张）") {
-          b.setMode("daily")
-        }
-        Button("添加照片…") { b.choosePhotos(true, true) }
-      }
-      Button(s.album.isEmpty ? "每日随机 · 导入多张…" : "替换随机相册…") { b.choosePhotos(true) }
-    }.disabled(b.loadingPhoto)
-  }
-}
 struct Layout: Codable, Equatable {
   var area = 0
   var fade = 0.0
@@ -1131,10 +1118,19 @@ struct PhotoAdjust: View {
   func percent(_ value: CGFloat) -> String { String(Int((value * 100).rounded())) + "%" }
   func slider(_ name: String, _ binding: Binding<Double>, _ range: ClosedRange<Double>) -> some View
   {
-    HStack {
-      Text(name).frame(width: 48, alignment: .leading)
-      Slider(value: binding, in: range, step: 0.01).accessibilityLabel(name)
-      Text(percent(binding.wrappedValue)).monospacedDigit().frame(width: 43, alignment: .trailing)
+    HStack(spacing: 8) {
+      Text(name)
+        .font(.system(size: 12))
+        .foregroundStyle(PaperPalette.inkMuted)
+        .frame(width: 42, alignment: .leading)
+      Slider(value: binding, in: range, step: 0.01)
+        .accessibilityLabel(name)
+        .tint(rust)
+      Text(percent(binding.wrappedValue))
+        .font(.system(size: 11.5, design: .rounded))
+        .monospacedDigit()
+        .foregroundStyle(ink)
+        .frame(width: 38, alignment: .trailing)
     }
   }
   var preview: some View {
@@ -1142,13 +1138,13 @@ struct PhotoAdjust: View {
     let size = CGSize(width: page.width * scale, height: page.height * scale)
     let (top, h) = b.draft.region(size.height, head * scale)
     return ZStack {
-      RoundedRectangle(cornerRadius: 9).fill(ink.opacity(0.06))
+      RoundedRectangle(cornerRadius: 10, style: .continuous).fill(PaperPalette.well)
       PaperSurface(photo: b.photo, layout: b.draft, head: head * scale)
         .frame(width: size.width, height: size.height)
         .overlay(alignment: .top) {
-          Rectangle().stroke(rust, lineWidth: 1).frame(height: h).offset(y: top)
-        }.clipShape(RoundedRectangle(cornerRadius: 4))
-        .shadow(color: .black.opacity(0.12), radius: 3)
+          Rectangle().stroke(rust, lineWidth: 1.2).frame(height: h).offset(y: top)
+        }.clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .shadow(color: .black.opacity(0.10), radius: 3)
         .contentShape(Rectangle())
         .gesture(
           DragGesture(minimumDistance: 1).onChanged { v in
@@ -1162,43 +1158,55 @@ struct PhotoAdjust: View {
     }.frame(height: 158)
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 11) {
       HStack {
-        Text("调整背景").font(.headline)
+        Text("背景取景")
+          .font(.system(size: 15, weight: .semibold, design: .serif))
         Spacer()
-        Text(b.photos.settings.mode == "daily" ? "应用到随机相册" : "固定照片").foregroundStyle(.secondary)
-          .font(.caption)
+        PaperBadge(
+          text: b.photos.settings.mode == "daily" ? "轮换相册" : "固定单图",
+          foreground: PaperPalette.inkMuted,
+          background: PaperPalette.well
+        )
       }
       preview
-      Text("拖动预览图调整位置，放大后可自由取景。").font(.caption).foregroundStyle(.secondary)
-      Picker("显示区域", selection: $b.draft.area) {
-        Text("整页").tag(0)
-        Text("页眉").tag(1)
-        Text("正文").tag(2)
-        Text("自定义").tag(3)
-      }.pickerStyle(.segmented).labelsHidden()
-      if b.draft.area == 3 {
-        slider(
-          "上边界",
-          Binding(get: { b.draft.start }, set: { b.draft.start = min($0, b.draft.end - 0.08) }),
-          0...0.92)
-        slider(
-          "下边界",
-          Binding(get: { b.draft.end }, set: { b.draft.end = max($0, b.draft.start + 0.08) }),
-          0.08...1)
+      Text("拖动预览图调整位置，放大后可自由裁切。")
+        .font(.system(size: 11))
+        .foregroundStyle(PaperPalette.inkFaint)
+      PaperSegment(
+        items: [(0, "整页"), (1, "页眉"), (2, "正文"), (3, "自定义")],
+        selection: $b.draft.area
+      )
+      VStack(spacing: 8) {
+        if b.draft.area == 3 {
+          slider(
+            "上界",
+            Binding(get: { b.draft.start }, set: { b.draft.start = min($0, b.draft.end - 0.08) }),
+            0...0.92)
+          slider(
+            "下界",
+            Binding(get: { b.draft.end }, set: { b.draft.end = max($0, b.draft.start + 0.08) }),
+            0.08...1)
+        }
+        slider("淡化", $b.draft.fade, 0...1)
+        slider("缩放", $b.draft.zoom, 1...4)
+        Toggle(isOn: $b.draft.soft) {
+          Text("保留柔光遮罩，便于阅读").font(.system(size: 12))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
       }
-      slider("透明度", $b.draft.fade, 0...1)
-      slider("缩放", $b.draft.zoom, 1...4)
-      Toggle("保留浅色遮罩，方便阅读", isOn: $b.draft.soft)
-      Divider()
-      HStack {
-        Button("恢复默认") { b.draft = Layout() }
+      .paperCard(radius: 10, padding: 11, solid: true)
+
+      PaperDivider()
+      HStack(spacing: 8) {
+        PaperSecondaryButton(title: "恢复默认", accent: PaperPalette.inkMuted) { b.draft = Layout() }
         Spacer()
-        Button("取消") { b.adjusting = false }
-        Button("保存") { b.saveLayout() }.buttonStyle(.borderedProminent)
+        PaperSecondaryButton(title: "取消") { b.adjusting = false }
+        PaperPrimaryButton(title: "保存") { b.saveLayout() }
       }
-    }.padding(16).frame(width: 330).buttonStyle(.bordered).tint(ink).environment(
-      \.colorScheme, .light)
+    }
+    .paperPopover(width: 332, padding: 16)
   }
 }
 struct MarkdownReport: NSViewRepresentable {
@@ -1287,169 +1295,339 @@ struct PaperView: View {
   @ObservedObject var b: Book
   @State var calendarOpen = false
   @State var picker = false
+  @State var quickSettings = false
+  @State var galleryOpen = false
+  @State var draggingImage = false
   @State var page = CGSize(width: 410, height: 570)
   @State var header: CGFloat = 114
-  @FocusState var writing: Bool
+
+  private var plainCharCount: Int {
+    NoteAssets.plainPreview(b.body).text.filter { !$0.isWhitespace && !$0.isNewline }.count
+  }
+
+  private var providerDotColor: Color {
+    if !b.issue.isEmpty { return PaperPalette.danger }
+    if b.busy { return PaperPalette.amber }
+    if b.ai.mode == .local { return PaperPalette.inkFaint }
+    return b.health.contains("成功") || b.health.contains("通过") || b.health.contains("已登录")
+      ? PaperPalette.sage : PaperPalette.inkMuted
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
+      // Header
       VStack(alignment: .leading, spacing: 0) {
         HStack {
           Text("随 心 记").font(.system(size: 12, weight: .bold, design: .serif)).foregroundStyle(rust)
-          Text(" /  DAILY NOTES").font(.system(size: 9, weight: .medium)).tracking(1.7).opacity(
-            0.58)
+          Text(" /  DAILY NOTES").font(.system(size: 9, weight: .medium)).tracking(1.7).opacity(0.55)
           Spacer()
           Button {
             if b.ai.mode == .local { b.settingsOpen = true } else { picker = true }
           } label: {
             HStack(spacing: 4) {
               Image(
-                systemName: b.weather.contains("雨")
-                  ? "cloud.rain" : b.weather.contains("晴") ? "sun.max" : "cloud.sun")
-              Text(b.ai.mode == .local ? "天气已停用" : b.city.name + "  " + b.weather).lineLimit(1)
+                systemName: b.ai.mode == .local
+                  ? "cloud"
+                  : b.weather.contains("雨")
+                    ? "cloud.rain" : b.weather.contains("晴") ? "sun.max" : "cloud.sun"
+              )
+              .font(.system(size: 11))
+              Text(b.ai.mode == .local ? "离线" : b.city.name + "  " + b.weather)
+                .lineLimit(1)
             }
-          }.popover(isPresented: $picker) { PickerView(b: b) }.font(.system(size: 12))
-        }.padding(.top, 6)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(b.ai.mode == .local ? PaperPalette.inkMuted : ink.opacity(0.85))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(PaperPalette.paper.opacity(0.65), in: Capsule())
+          }
+          .popover(isPresented: $picker) { PickerView(b: b) }
+        }
+        .padding(.top, 6)
+
         HStack(spacing: 11) {
           Text(String(b.day.suffix(2))).font(.custom("Baskerville", size: 62))
           VStack(alignment: .leading, spacing: 4) {
             Text(String(b.stamp.suffix(3))).font(.system(size: 15, weight: .medium, design: .serif))
-            Text(String(b.day.prefix(7)).replacingOccurrences(of: "-", with: " . ")).font(
-              .system(size: 11, design: .rounded)
-            ).tracking(1)
+            Text(String(b.day.prefix(7)).replacingOccurrences(of: "-", with: " . "))
+              .font(.system(size: 11, design: .rounded))
+              .tracking(1)
+              .foregroundStyle(PaperPalette.inkMuted)
           }
-        }.padding(.bottom, 14)
-      }.padding(.horizontal, 23).frame(maxWidth: .infinity, alignment: .leading)
-        .background { if b.photo == nil { Landscape() } }.onGeometryChange(for: CGFloat.self) {
-          $0.size.height + 7
-        } action: {
-          header = $0
-        }.padding(.horizontal, -23)
-      HStack(spacing: 10) {
+        }
+        .padding(.bottom, 14)
+      }
+      .padding(.horizontal, 23)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background { if b.photo == nil { Landscape() } }
+      .onGeometryChange(for: CGFloat.self) {
+        $0.size.height + 7
+      } action: {
+        header = $0
+      }
+      .padding(.horizontal, -23)
+
+      // Tab bar & toolbar icons
+      HStack(spacing: 12) {
         ForEach(0..<5, id: \.self) { i in
-          Button(["随记", "待办", "记忆", "汇报", "✦ AI"][i]) { b.tab = i }
-            .foregroundColor(b.tab == i ? rust : ink.opacity(0.7))
+          let labels = ["随记", "待办", "记忆", "汇报", "整理"]
+          Button(labels[i]) { b.tab = i }
+            .font(.system(size: 13, weight: b.tab == i ? .semibold : .medium))
+            .foregroundColor(b.tab == i ? rust : ink.opacity(0.68))
             .overlay(alignment: .bottom) {
               if b.tab == i { Capsule().fill(rust).frame(height: 2).offset(y: 6) }
             }
         }
         Spacer()
-        Button {
-          calendarOpen.toggle()
-        } label: {
-          Image(systemName: "calendar").frame(width: 18, height: 18)
-        }.help("日历").popover(isPresented: $calendarOpen) { NoteCalendar(b: b) }
-        Button {
-          NSWorkspace.shared.open(b.root)
-        } label: {
-          Image(systemName: "folder")
-        }.help("打开 schedule")
-        Button {
-          b.pin()
-        } label: {
-          Image(systemName: b.pinned ? "pin.fill" : "pin")
-        }.help("置顶 ⌘P")
-        Menu {
-          Button("AI 设置中心…") { b.settingsOpen = true }
-          BackgroundMenu(b: b)
-          Divider()
-          Button(b.auto ? "关闭自动整理" : "配置自动整理…") {
-            if b.auto { b.auto = false } else { b.settingsOpen = true }
-          }.disabled(b.ai.mode == .local)
-          Toggle("进展汇报 · 09:00 / 18:00", isOn: $b.alerts)
-          Button("现在生成汇报") { b.brief(Date(), manual: true) }
-          Divider()
-          Text("显示 / 隐藏  " + b.hotkey + "   ·   收起 Esc")
-          Text("随记 ⌘1   ·   AI ⌘2   ·   整理 ⌘↩   ·   置顶 ⌘P")
-          Divider()
-          Button("打开归档文件夹") { NSWorkspace.shared.open(b.root) }
-          Button("查看 AI 整理文件") { NSWorkspace.shared.open(b.reports) }
-          Divider()
-          Button("隐藏随心记") { NSApp.keyWindow?.orderOut(nil) }
-          Button("退出随心记") { NSApp.terminate(nil) }
-        } label: {
-          Image(systemName: "ellipsis.circle")
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        HStack(spacing: 3) {
+          PaperIconButton(systemName: "calendar", active: calendarOpen, helpText: "日历") {
+            calendarOpen.toggle()
+          }
+          .popover(isPresented: $calendarOpen) { NoteCalendar(b: b) }
+
+          PaperIconButton(systemName: "folder", helpText: "打开 schedule") {
+            NSWorkspace.shared.open(b.root)
+          }
+
+          PaperIconButton(
+            systemName: b.pinned ? "pin.fill" : "pin",
+            active: b.pinned,
+            helpText: "置顶 ⌘P"
+          ) {
+            b.pin()
+          }
+
+          PaperIconButton(
+            systemName: "ellipsis.circle",
+            active: quickSettings || b.adjusting,
+            helpText: "更多设置"
+          ) {
+            quickSettings.toggle()
+          }
+          .popover(isPresented: $quickSettings, arrowEdge: .bottom) {
+            QuickSettingsPopover(b: b, isPresented: $quickSettings)
+          }
           .popover(isPresented: $b.adjusting, arrowEdge: .leading) {
             PhotoAdjust(b: b, page: page, head: header)
           }
-      }.font(.system(size: 13, weight: .semibold)).padding(.vertical, 14)
-      if (1...3).contains(b.tab) {
-        Archive(b: b).id(b.tab)
+        }
+      }
+      .padding(.vertical, 12)
+
+      // Main content
+      if b.tab == 1 {
+        TasksView(b: b)
+      } else if b.tab == 2 {
+        MemoriesView(b: b)
+      } else if b.tab == 3 {
+        BriefsView(b: b)
       } else if b.tab == 4 {
         if b.report.isEmpty {
-          Text(b.busy ? "正在整理，请稍候…" : "整理完成后，计划和调研会出现在这里。")
-            .foregroundStyle(.secondary).frame(
-              maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          PaperEmptyState(
+            icon: b.busy ? "hourglass" : "doc.text",
+            title: b.busy ? "正在整理，请稍候…" : "今日尚未整理",
+            hint: b.busy ? nil : "写完随记后点右下角「整理」或按 ⌘↩"
+          )
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          MarkdownReport(source: b.report).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+          MarkdownReport(source: b.report)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PaperPalette.lineSoft, lineWidth: 1)
+            )
         }
       } else {
-        ZStack(alignment: .topLeading) {
-          Canvas { ctx, size in
-            for x in stride(from: 6.0, to: size.width, by: 16) {
-              for y in stride(from: 9.0, to: size.height, by: 16) {
-                ctx.fill(
-                  Path(ellipseIn: CGRect(x: x, y: y, width: 1.25, height: 1.25)),
-                  with: .color(ink.opacity(0.14)))
+        VStack(spacing: 7) {
+          MorningRibbon(b: b)
+          ZStack(alignment: .topLeading) {
+            Canvas { ctx, size in
+              for x in stride(from: 6.0, to: size.width, by: 16) {
+                for y in stride(from: 9.0, to: size.height, by: 16) {
+                  ctx.fill(
+                    Path(ellipseIn: CGRect(x: x, y: y, width: 1.25, height: 1.25)),
+                    with: .color(ink.opacity(0.14)))
+                }
               }
             }
-          }.allowsHitTesting(false)
-          if b.body.isEmpty {
-            Text("写下今天的安排，或一闪而过的想法…").foregroundColor(ink.opacity(0.42)).padding(.leading, 5)
+            .allowsHitTesting(false)
+
+            if b.body.isEmpty {
+              Text("写下今天的安排，或一闪而过的想法…")
+                .font(.system(size: 15.5))
+                .foregroundColor(ink.opacity(0.40))
+                .padding(.leading, 6)
+                .padding(.top, 4)
+                .allowsHitTesting(false)
+            }
+
+            NoteTextEditor(
+              text: Binding(get: { b.body }, set: b.edit),
+              root: b.root,
+              day: b.day,
+              disabled: !b.error.isEmpty && !b.dirty,
+              pendingInsert: $b.pendingNoteImages,
+              onEdit: b.edit,
+              onImportURLs: { b.importNoteURLs($0) },
+              onImportImage: { b.importNoteImage($0) },
+              onSelectImage: { b.activeImage = $0 },
+              onDragStateChange: { draggingImage = $0 }
+            )
+
+            if draggingImage {
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PaperPalette.paper.opacity(0.86))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(rust, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                )
+                .overlay {
+                  VStack(spacing: 6) {
+                    Image(systemName: "photo.badge.plus")
+                      .font(.system(size: 22))
+                      .foregroundStyle(rust)
+                    Text("松手插入图片")
+                      .font(.system(size: 13, weight: .semibold))
+                      .foregroundStyle(rust)
+                  }
+                }
+                .allowsHitTesting(false)
+            }
           }
-          TextEditor(text: Binding(get: { b.body }, set: b.edit)).focused($writing).onAppear {
-            writing = true
-          }.scrollContentBackground(.hidden).id(b.day).disabled(!b.error.isEmpty && !b.dirty)
-        }.font(.system(size: 16)).lineSpacing(6)
+
+          // Subtle note attachment bar
+          let images = b.noteImages
+          HStack(spacing: 7) {
+            Button {
+              b.chooseNoteImages()
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "photo.badge.plus")
+                  .font(.system(size: 11))
+                Text("插入图片")
+                  .font(.system(size: 11, weight: .medium))
+              }
+              .foregroundStyle(PaperPalette.inkMuted)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 4)
+              .background(PaperPalette.well, in: Capsule())
+            }
+            .help("插入图片 ⇧⌘I · 也支持 ⌘V 粘贴截图或拖入")
+
+            if !images.isEmpty {
+              Button {
+                galleryOpen.toggle()
+              } label: {
+                PaperBadge(
+                  text: "\(images.count) 张图",
+                  foreground: rust,
+                  background: PaperPalette.rustSoft,
+                  icon: "photo"
+                )
+              }
+              .popover(isPresented: $galleryOpen, arrowEdge: .top) {
+                NoteImagesPopover(
+                  refs: images,
+                  onAdd: {
+                    galleryOpen = false
+                    b.chooseNoteImages()
+                  },
+                  onSelect: { ref in
+                    galleryOpen = false
+                    b.activeImage = ref
+                  }
+                )
+              }
+            }
+
+            Spacer()
+
+            if plainCharCount > 0 {
+              Text("\(plainCharCount) 字")
+                .font(.system(size: 10.5, design: .rounded))
+                .foregroundStyle(PaperPalette.inkFaint)
+            }
+          }
+        }
       }
-      Divider().padding(.vertical, 12)
-      HStack {
+
+      PaperDivider().padding(.vertical, 10)
+
+      // Bottom status & action bar
+      HStack(spacing: 7) {
         if !b.error.isEmpty {
-          Button(b.error) { if b.dirty { b.save() } else { b.load() } }.foregroundColor(.red)
+          Button(b.error) { if b.dirty { b.save() } else { b.load() } }
+            .foregroundColor(PaperPalette.danger)
         } else {
-          Text(b.loadingPhoto ? "导入中…" : (b.body.isEmpty ? "北京时间" : "已保存")).foregroundStyle(
-            .secondary)
+          Text(b.loadingPhoto ? "导入中…" : (b.body.isEmpty ? "北京时间" : "已保存"))
+            .foregroundStyle(PaperPalette.inkFaint)
           Button {
             b.settingsOpen = true
           } label: {
             HStack(spacing: 4) {
-              Circle().fill(
-                !b.issue.isEmpty
-                  ? Color.red
-                  : b.busy
-                    ? .orange : b.health.contains("成功") || b.health.contains("通过") ? .green : .gray
-              ).frame(width: 7, height: 7)
+              Circle().fill(providerDotColor).frame(width: 6.5, height: 6.5)
               Text(b.ai.label).fontWeight(.medium)
             }
-          }.help("AI 设置中心 · " + b.health)
-          Text(!b.issue.isEmpty && !b.busy ? "连接异常" : b.status).foregroundStyle(.secondary)
-            .lineLimit(1).help(b.issue)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(PaperPalette.well, in: Capsule())
+          }
+          .help("模型与连接 · " + b.health)
+          Text(!b.issue.isEmpty && !b.busy ? "连接异常" : b.status)
+            .foregroundStyle(!b.issue.isEmpty && !b.busy ? PaperPalette.danger : PaperPalette.inkMuted)
+            .lineLimit(1)
+            .help(b.issue)
         }
         Spacer()
         Button {
           b.process(true)
         } label: {
-          Text(b.ai.mode == .local ? "设置 AI" : b.busy ? "整理中…" : "立即整理").padding(.horizontal, 13)
-            .padding(.vertical, 7).background(
-              ink, in: Capsule()
-            ).foregroundColor(.white)
-        }.disabled(b.busy)
-      }.font(.system(size: 11))
-      Text(b.hotkey + " 显隐   ·   Esc 收起   ·   ⌘↩ 整理   ·   ⌘1 随记   ·   ⌘2 AI   ·   ⌘P 置顶")
-        .font(.system(size: 10, weight: .medium)).foregroundColor(ink.opacity(0.65))
-        .lineLimit(1).minimumScaleFactor(0.78).frame(maxWidth: .infinity).padding(.top, 10)
-    }.sheet(isPresented: $b.settingsOpen) { AISettings(b: b) }.buttonStyle(.plain).padding(
-      .horizontal, 23
-    ).padding(.bottom, 11).padding(.top, 7).frame(
-      minWidth: 375, minHeight: 380
-    ).foregroundColor(ink).onGeometryChange(for: CGSize.self) {
+          Text(b.ai.mode == .local ? "连接模型" : b.busy ? "整理中…" : "立即整理")
+            .font(.system(size: 11.5, weight: .semibold))
+            .padding(.horizontal, 13)
+            .padding(.vertical, 6.5)
+            .background(b.busy ? ink.opacity(0.45) : ink, in: Capsule())
+            .foregroundColor(.white)
+        }
+        .disabled(b.busy)
+      }
+      .font(.system(size: 11))
+
+      Text(b.hotkey + " 显隐   ·   Esc 收起   ·   ⌘↩ 整理   ·   ⌘1 随记   ·   ⌘2 整理   ·   ⌘P 置顶")
+        .font(.system(size: 10, weight: .medium))
+        .foregroundColor(ink.opacity(0.55))
+        .lineLimit(1)
+        .minimumScaleFactor(0.78)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 9)
+    }
+    .sheet(isPresented: $b.settingsOpen) { AISettings(b: b) }
+    .sheet(isPresented: $b.proactiveDrawerOpen) { ProactiveDrawerSheet(b: b) }
+    .sheet(item: $b.activeArtifactJob) { job in ArtifactReaderSheet(b: b, job: job) }
+    .sheet(item: $b.activeImage) { ref in
+      ImageLightboxView(
+        ref: ref,
+        onSaveAlt: { b.updateNoteImageAlt(ref, $0) },
+        onDelete: { b.removeNoteImage(ref) },
+        onClose: { b.activeImage = nil }
+      )
+    }
+    .buttonStyle(.plain)
+    .padding(.horizontal, 23)
+    .padding(.bottom, 11)
+    .padding(.top, 7)
+    .frame(minWidth: 375, minHeight: 380)
+    .foregroundColor(ink)
+    .onGeometryChange(for: CGSize.self) {
       $0.size
     } action: {
       page = $0
-    }.background(
+    }
+    .background(
       PaperSurface(photo: b.photo, layout: b.adjusting ? b.draft : b.layout, head: header)
-    ).environment(\.colorScheme, .light)
+    )
+    .environment(\.colorScheme, .light)
   }
 }
 #if !TESTING
@@ -1499,6 +1677,10 @@ struct PaperView: View {
           self.window.orderOut(nil)
           return nil
         }
+        if flags == [.command, .shift], Int(e.keyCode) == kVK_ANSI_I {
+          self.book.chooseNoteImages()
+          return nil
+        }
         guard flags == .command else { return e }
         switch Int(e.keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter: self.book.process(true)
@@ -1540,11 +1722,34 @@ struct PaperView: View {
           self?.show()
           self?.book.tab = 3
         } label: {
-          VStack(alignment: .leading, spacing: 7) {
-            Text("随心记  ·  " + title + "                         查看汇报  →").bold()
-            Text(detail).font(.callout)
-          }.frame(width: 324, height: 80).background(ink, in: RoundedRectangle(cornerRadius: 15))
-            .foregroundColor(.white)
+          HStack(spacing: 0) {
+            Rectangle().fill(rust).frame(width: 4)
+            VStack(alignment: .leading, spacing: 5) {
+              HStack {
+                Text("随心记 · " + title)
+                  .font(.system(size: 13, weight: .semibold, design: .serif))
+                  .foregroundStyle(ink)
+                Spacer()
+                Text("查看 →")
+                  .font(.system(size: 11.5, weight: .semibold))
+                  .foregroundStyle(rust)
+              }
+              Text(detail)
+                .font(.system(size: 12))
+                .foregroundStyle(PaperPalette.inkMuted)
+                .lineLimit(2)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 12)
+          }
+          .frame(width: 324, height: 80)
+          .background(PaperPalette.paper, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+          .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+              .stroke(PaperPalette.line, lineWidth: 1)
+          )
+          .environment(\.colorScheme, .light)
         }.buttonStyle(.plain))
       panel = p
       p.orderFrontRegardless()

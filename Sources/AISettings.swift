@@ -34,10 +34,12 @@ extension Book {
     checkLogin()
   }
 }
+
 struct AISettings: View {
   @ObservedObject var b: Book
   @State var c: AIConfig
   @State var automatic: Bool
+  @State var proactiveOn: Bool
   @State var secret = ""
   @State var result = ""
   @State var testing = false
@@ -46,12 +48,17 @@ struct AISettings: View {
   @State var deleting = false
   @State var available = [String]()
   @State var loginProcess: Process?
+
   init(b: Book) {
     self.b = b
     _c = State(initialValue: b.ai)
     _automatic = State(initialValue: b.auto && b.ai.mode != .local)
+    _proactiveOn = State(initialValue: b.proactiveEnabled)
   }
+
   var key: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
+  var locked: Bool { testing || loginProcess != nil }
+
   func reset() {
     result = ""
     passed = false
@@ -74,7 +81,7 @@ struct AISettings: View {
           snapshot, "这是一条连接测试，不使用任何工具。只输出 JSON，report 填 OK，tasks 和 memories 填空数组。", secret: token)
         guard !answer.report.isEmpty else { throw AIProblem("模型没有返回测试报告") }
         passed = true
-        result = "测试成功 · 已收到有效的结构化结果"
+        result = "连接正常 · 已返回结构化结果"
       } catch { reportError(error) }
     }
   }
@@ -87,7 +94,7 @@ struct AISettings: View {
         if c.mode == .agy {
           result = try await Task.detached { try Antigravity.login() }.value
         } else {
-          result = try await Task.detached { try Assistant.login() }.value + " · 可测试连接"
+          result = try await Task.detached { try Assistant.login() }.value
         }
       } catch {
         reportError(error)
@@ -116,13 +123,14 @@ struct AISettings: View {
       loginProcess = p
       result =
         c.mode == .agy
-        ? "请在浏览器登录 Google。若未打开，在终端运行 agy login。" : "请在浏览器完成登录。若未打开，请在终端运行 codex login。"
+        ? "请在浏览器完成 Google 登录（或终端运行 agy login）"
+        : "请在浏览器完成登录（或终端运行 codex login）"
     } catch { reportError(error) }
   }
   func save() {
     do {
       if c.mode == .agy && !passed && (c != b.ai || (automatic && !b.auto)) {
-        throw AIProblem("请先测试 Gemini 连接，再保存。")
+        throw AIProblem("首次启用或切换 Gemini 模型前，请先测试连接。")
       }
       if c.mode == .api {
         _ = try c.endpoint()
@@ -136,175 +144,316 @@ struct AISettings: View {
           try Vault.save(c.account, key)
         }
       }
+      b.proactiveEnabled = proactiveOn
       try b.applyAI(c, automatic, passed)
     } catch { reportError(error) }
   }
+
   var geminiPane: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      Text("通过 Antigravity 登录 Google").bold()
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Antigravity CLI").font(.system(size: 13, weight: .semibold))
+        Spacer()
+        Link(
+          "安装说明 ↗",
+          destination: URL(string: "https://antigravity.google/docs/install/?tab=cli")!
+        )
+        .font(.system(size: 11.5))
+        .foregroundStyle(rust)
+      }
       if let cli = Antigravity.cli {
-        Text(cli).font(.caption.monospaced()).textSelection(.enabled)
-        HStack {
-          Button("浏览器登录") { login() }
-          Button("检测登录") { inspect() }
-          Button("读取模型") {
+        Text(cli)
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(PaperPalette.inkMuted)
+          .textSelection(.enabled)
+        HStack(spacing: 8) {
+          PaperSecondaryButton(title: "浏览器登录", disabled: locked) { login() }
+          PaperSecondaryButton(title: "检测状态", disabled: locked) { inspect() }
+          PaperSecondaryButton(title: "读取模型", disabled: locked) {
             reset()
             testing = true
             Task {
               defer { testing = false }
               do {
                 available = try await Task.detached { try Antigravity.models() }.value
-                result = "已读取 " + String(available.count) + " 个 Gemini 模型"
+                result = "已读取 \(available.count) 个可用模型"
               } catch { reportError(error) }
             }
           }
         }
-        Picker("模型", selection: $c.agyModel) {
-          Text("自动选择可用 Gemini").tag(String?.none)
-          ForEach(Array(Set(available + [c.agyModel].compactMap { $0 })).sorted(), id: \.self) {
-            id in Text(id).tag(Optional(id))
+        HStack(spacing: 10) {
+          Text("模型").font(.system(size: 12)).foregroundStyle(PaperPalette.inkMuted)
+          Picker("", selection: $c.agyModel) {
+            Text("自动选择").tag(String?.none)
+            ForEach(Array(Set(available + [c.agyModel].compactMap { $0 })).sorted(), id: \.self) {
+              id in Text(id).tag(Optional(id))
+            }
           }
+          .labelsHidden()
+          .pickerStyle(.menu)
+          .tint(ink)
+          Spacer()
         }
-        Text("仅使用本机官方 CLI。占用 Antigravity 额度，可能保留会话记录。此模式不提供网页调研。").font(.caption).foregroundStyle(
-          .secondary)
+        Text("使用本机官方 CLI，不支持网页调研。")
+          .font(.system(size: 11))
+          .foregroundStyle(PaperPalette.inkFaint)
       } else {
-        Text("未检测到 agy，需单独安装官方 CLI。安装后重新打开设置。")
+        Text("未检测到 agy，安装后重新打开即可登录。")
+          .font(.system(size: 12))
+          .foregroundStyle(PaperPalette.inkMuted)
       }
-      Link(
-        "Antigravity CLI 安装与登录 ↗",
-        destination: URL(string: "https://antigravity.google/docs/install/?tab=cli")!)
     }
+    .paperCard(radius: 10, padding: 13, solid: true)
   }
+
   var codexPane: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text("使用本机 Codex 登录").bold()
-      Text("通过 ChatGPT 账号使用 Codex 额度，也可沿用 CLI 当前的登录方式。").font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Text("Codex CLI").font(.system(size: 13, weight: .semibold))
+        Spacer()
+        Link("登录帮助 ↗", destination: URL(string: "https://developers.openai.com/codex/auth/")!)
+          .font(.system(size: 11.5))
+          .foregroundStyle(rust)
+      }
       if let cli = Assistant.cli {
-        Text(cli).font(.caption.monospaced()).textSelection(.enabled)
-        HStack {
-          Button("浏览器登录") { login() }
-          Button("检测登录") { inspect() }
-          Link("登录帮助", destination: URL(string: "https://developers.openai.com/codex/auth/")!)
+        Text(cli)
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(PaperPalette.inkMuted)
+          .textSelection(.enabled)
+        HStack(spacing: 8) {
+          PaperSecondaryButton(title: "浏览器登录", disabled: locked) { login() }
+          PaperSecondaryButton(title: "检测状态", disabled: locked) { inspect() }
         }
-        Toggle("整理时允许搜索公开网页", isOn: $c.web)
+        PaperDivider()
+        Toggle(isOn: $c.web) {
+          Text("整理时允许检索公开网页").font(.system(size: 12.5))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
       } else {
-        Text("未检测到 Codex。安装后重新打开设置，再登录 ChatGPT。")
-        Link("查看官方安装说明", destination: URL(string: "https://github.com/openai/codex")!)
-        Text("brew install --cask codex").font(.callout.monospaced()).textSelection(.enabled)
+        Text("未检测到 Codex，安装后重新打开。")
+          .font(.system(size: 12))
+          .foregroundStyle(PaperPalette.inkMuted)
+        Text("brew install --cask codex")
+          .font(.system(size: 11.5, design: .monospaced))
+          .padding(.horizontal, 9)
+          .padding(.vertical, 6)
+          .background(PaperPalette.well, in: RoundedRectangle(cornerRadius: 6))
+          .textSelection(.enabled)
       }
     }
+    .paperCard(radius: 10, padding: 13, solid: true)
   }
+
   var apiPane: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Picker("服务商", selection: $c.provider) {
-        ForEach(Provider.allCases, id: \.self) { p in Text(p.rawValue).tag(p) }
+      HStack(spacing: 8) {
+        Text("服务商").font(.system(size: 12)).foregroundStyle(PaperPalette.inkMuted)
+        Picker("", selection: $c.provider) {
+          ForEach(Provider.allCases, id: \.self) { p in Text(p.rawValue).tag(p) }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .tint(ink)
+        Spacer()
+        if let url = URL(string: c.provider.console), c.provider != .custom {
+          Link("获取密钥 ↗", destination: url)
+            .font(.system(size: 11.5))
+            .foregroundStyle(rust)
+        }
       }
       if c.provider == .custom {
-        TextField("https://example.com/v1", text: $c.base)
-        Text("仅使用可信的 HTTPS 地址，将调用 /chat/completions。").font(.caption)
+        PaperField(placeholder: "https://example.com/v1", text: $c.base, monospace: true)
       }
-      HStack {
-        Text("模型 ID")
-        TextField("填入服务商提供的模型 ID", text: $c.model).autocorrectionDisabled()
-        if c.provider != .custom { Button("重置") { c.model = c.provider.model } }
-      }
-      SecureField("API Key · 已保存时留空沿用", text: $secret)
-      HStack {
-        if let url = URL(string: c.provider.console), c.provider != .custom {
-          Link("获取 API Key ↗", destination: url)
+      HStack(spacing: 7) {
+        PaperField(placeholder: "模型 ID", text: $c.model, monospace: true)
+          .autocorrectionDisabled()
+        if c.provider != .custom {
+          PaperSecondaryButton(title: "默认") { c.model = c.provider.model }
         }
-        Spacer()
-        Button("删除已存密钥") { deleting = true }.foregroundStyle(.red)
       }
-      Text("密钥仅存入本机钥匙串。API 由服务商独立计费，当前模式不调用联网搜索。模型 ID 可按账号权限修改。").font(.caption).foregroundStyle(
-        .secondary)
-    }.textFieldStyle(.roundedBorder)
+      PaperField(placeholder: "API Key（已存则留空沿用）", text: $secret, secure: true)
+      HStack {
+        Text("密钥存于本机钥匙串 · 暂不含联网搜索")
+          .font(.system(size: 11))
+          .foregroundStyle(PaperPalette.inkFaint)
+        Spacer()
+        Button("移除密钥") { deleting = true }
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(PaperPalette.danger)
+      }
+    }
+    .paperCard(radius: 10, padding: 13, solid: true)
   }
+
+  var localPane: some View {
+    HStack(alignment: .top, spacing: 11) {
+      Image(systemName: "internaldrive")
+        .font(.system(size: 17))
+        .foregroundStyle(PaperPalette.sage)
+        .padding(.top, 2)
+      VStack(alignment: .leading, spacing: 4) {
+        Text("纯本地模式").font(.system(size: 13, weight: .semibold))
+        Text("不发起外部 AI 或天气请求，保留随记、日历、待办、记忆与本地汇报。")
+          .font(.system(size: 12))
+          .foregroundStyle(PaperPalette.inkMuted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .paperCard(radius: 10, padding: 13, solid: true)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      HStack {
-        Image(systemName: "sparkles").foregroundStyle(rust)
-        Text("AI 设置中心").font(.title2.bold())
+      HStack(alignment: .center) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("整理与模型")
+            .font(.system(size: 17, weight: .semibold, design: .serif))
+          Text("选择随记整理所用的连接方式")
+            .font(.system(size: 11.5))
+            .foregroundStyle(PaperPalette.inkMuted)
+        }
         Spacer()
-        Text("随心记").foregroundStyle(.secondary)
+        PaperIconButton(systemName: "xmark", helpText: "关闭") {
+          if loginProcess == nil { b.settingsOpen = false }
+        }
+        .disabled(loginProcess != nil)
       }
-      Picker("模式", selection: $c.mode) {
-        ForEach(Mode.allCases, id: \.self) { m in Text(m.rawValue).tag(m) }
-      }.labelsHidden().pickerStyle(.segmented).disabled(testing || loginProcess != nil)
+
+      PaperSegment(
+        items: Mode.allCases.map { ($0, $0.rawValue) },
+        selection: $c.mode,
+        disabled: locked
+      )
+
       Group {
         if c.mode == .local {
-          Label("仅保存在这台 Mac", systemImage: "internaldrive").font(.headline)
-          Text("停止 AI 请求、联网搜索和天气更新。仍可写随记、管理待办与记忆、查看已有报告和本地汇报。桌面文件夹可能由系统同步。")
+          localPane
         } else {
-          if c.mode == .codex { codexPane } else if c.mode == .agy { geminiPane } else { apiPane }
-          Divider()
-          Toggle("停笔 10 分钟后自动整理", isOn: $automatic)
-          Text("整理会向所选服务发送笔记、相关记忆、待办和历史摘要。开启自动整理还会补处理旧笔记与手动待办。测试只发送固定样例，可能消耗额度。").font(.caption)
-            .foregroundStyle(.secondary)
+          if c.mode == .codex {
+            codexPane
+          } else if c.mode == .agy {
+            geminiPane
+          } else {
+            apiPane
+          }
+          VStack(alignment: .leading, spacing: 7) {
+            Toggle(isOn: $automatic) {
+              Text("停笔 10 分钟后自动整理").font(.system(size: 12.5, weight: .medium))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            Toggle(isOn: $proactiveOn) {
+              Text("静置与唤醒时主动调研、起草初稿并持续跟进").font(.system(size: 12.5))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!automatic)
+            Text("整理与主动准备仅读取本地笔记和相关记忆，不会对外发送消息；连接测试仅发固定样例。")
+              .font(.system(size: 11))
+              .foregroundStyle(PaperPalette.inkFaint)
+          }
+          .padding(.horizontal, 2)
         }
-      }.disabled(testing || loginProcess != nil)
+      }
+      .disabled(locked)
+
       if !b.issue.isEmpty && !passed && c == b.ai {
-        Text("上次请求 · " + b.issue).foregroundStyle(.red).font(.callout)
+        statusBanner("上次异常 · " + b.issue, fg: PaperPalette.danger, bg: PaperPalette.dangerSoft)
       }
       if !result.isEmpty {
-        Text(result).font(.callout).foregroundColor(failed ? .red : ink).textSelection(.enabled)
+        statusBanner(
+          result,
+          fg: failed ? PaperPalette.danger : (passed ? PaperPalette.sage : ink),
+          bg: failed ? PaperPalette.dangerSoft : (passed ? PaperPalette.sageSoft : PaperPalette.well)
+        )
       }
-      if b.busy { Text("正在整理，完成后可以更改配置。").foregroundStyle(.secondary) }
-      HStack {
+      if b.busy {
+        statusBanner("正在整理中，完成后可修改配置。", fg: PaperPalette.amber, bg: PaperPalette.amberSoft)
+      }
+
+      PaperDivider()
+
+      HStack(spacing: 8) {
         if loginProcess != nil {
-          Button("取消登录") {
+          PaperSecondaryButton(title: "取消登录", accent: PaperPalette.danger, fill: PaperPalette.dangerSoft) {
             let p = loginProcess
             loginProcess = nil
             p?.terminate()
             reset()
           }
         } else if c.mode != .local {
-          Button(testing ? "检测中…" : "测试连接") { test() }.disabled(testing || b.busy)
+          PaperSecondaryButton(
+            title: testing ? "检测中…" : "测试连接",
+            disabled: testing || b.busy
+          ) { test() }
         }
         Spacer()
-        Button("取消") { b.settingsOpen = false }.disabled(loginProcess != nil)
-        Button("保存") { save() }.buttonStyle(.borderedProminent).disabled(
-          testing || b.busy || loginProcess != nil)
-      }
-    }.padding(22).frame(width: 420).fixedSize(horizontal: false, vertical: true).buttonStyle(
-      .bordered
-    ).tint(ink).foregroundColor(ink).background(Color(red: 1, green: 0.986, blue: 0.949))
-      .environment(\.colorScheme, .light)
-      .onAppear { if c.mode == .agy || c.mode == .codex { inspect() } }
-      .onChange(of: c.mode) { _, m in
-        secret = ""
-        automatic = false
-        reset()
-        if m == .agy || m == .codex { inspect() }
-      }
-      .onChange(of: c.agyModel) { _, _ in reset() }
-      .onChange(of: c.provider) { _, _ in
-        secret = ""
-        automatic = false
-        reset()
-      }
-      .onChange(of: c.base) { _, _ in
-        secret = ""
-        automatic = false
-        reset()
-      }
-      .onChange(of: c.model) { _, _ in reset() }
-      .onChange(of: secret) { _, _ in reset() }
-      .alert("删除该服务的本地密钥？", isPresented: $deleting) {
-        Button("取消", role: .cancel) {}
-        Button("删除", role: .destructive) {
-          do {
-            try Vault.remove(c.account)
-            secret = ""
-            reset()
-            if b.ai.mode == .api && b.ai.account == c.account {
-              b.auto = false
-              b.health = ""
-              b.issue = "密钥已移除"
-            }
-            result = "已移除钥匙串中的密钥"
-          } catch { reportError(error) }
+        PaperSecondaryButton(title: "取消", disabled: loginProcess != nil) {
+          b.settingsOpen = false
         }
+        PaperPrimaryButton(
+          title: "保存",
+          disabled: testing || b.busy || loginProcess != nil
+        ) { save() }
       }
+    }
+    .padding(20)
+    .frame(width: 428)
+    .fixedSize(horizontal: false, vertical: true)
+    .background(PaperPalette.paper)
+    .foregroundStyle(ink)
+    .buttonStyle(.plain)
+    .tint(rust)
+    .environment(\.colorScheme, .light)
+    .onAppear { if c.mode == .agy || c.mode == .codex { inspect() } }
+    .onChange(of: c.mode) { _, m in
+      secret = ""
+      automatic = false
+      reset()
+      if m == .agy || m == .codex { inspect() }
+    }
+    .onChange(of: c.agyModel) { _, _ in reset() }
+    .onChange(of: c.provider) { _, _ in
+      secret = ""
+      automatic = false
+      reset()
+    }
+    .onChange(of: c.base) { _, _ in
+      secret = ""
+      automatic = false
+      reset()
+    }
+    .onChange(of: c.model) { _, _ in reset() }
+    .onChange(of: secret) { _, _ in reset() }
+    .alert("移除该服务的本地密钥？", isPresented: $deleting) {
+      Button("取消", role: .cancel) {}
+      Button("移除", role: .destructive) {
+        do {
+          try Vault.remove(c.account)
+          secret = ""
+          reset()
+          if b.ai.mode == .api && b.ai.account == c.account {
+            b.auto = false
+            b.health = ""
+            b.issue = "密钥已移除"
+          }
+          result = "已移除钥匙串中的密钥"
+        } catch { reportError(error) }
+      }
+    }
+  }
+
+  private func statusBanner(_ message: String, fg: Color, bg: Color) -> some View {
+    Text(message)
+      .font(.system(size: 11.5))
+      .foregroundStyle(fg)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
   }
 }

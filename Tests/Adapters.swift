@@ -55,5 +55,18 @@ func checkAdapters() throws {
       fatalError()
     } catch is AIProblem {}
   }
+  let triageEnvelope =
+    #"{"event":"result","result":{"status":"SUCCESS","structured_output":{"researchJobs":[],"prepJobs":[],"followUps":[],"resolvedFollowUpIds":[],"projectUpdates":[],"memorySupersedes":[]}}}"#
+  let triageDecoded = try Antigravity.decodeStructured(
+    Data(triageEnvelope.utf8), as: TriageResult.self)
+  precondition(triageDecoded.researchJobs.isEmpty && triageDecoded.projectUpdates.isEmpty)
+  cfg.base = "https://example.org/v1"
+  for p in Provider.allCases {
+    cfg.provider = p
+    if p == .custom { cfg.model = "mock-model" }
+    let tr = try Assistant.request(cfg, key, "triage sample", schema: TriageResult.schema)
+    let ar = try Assistant.request(cfg, key, "artifact sample", schema: ArtifactResult.schema)
+    precondition(tr.httpBody != nil && ar.httpBody != nil)
+  }
   print("PASS provider requests, response parsing, credentials and error handling")
 }

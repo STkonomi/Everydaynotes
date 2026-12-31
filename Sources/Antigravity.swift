@@ -55,6 +55,9 @@ enum Antigravity {
     id.range(of: "^gemini-[a-zA-Z0-9._-]+$", options: .regularExpression) != nil
   }
   static func decode(_ data: Data) throws -> Extract {
+    try decodeStructured(data, as: Extract.self)
+  }
+  static func decodeStructured<T: Decodable>(_ data: Data, as type: T.Type) throws -> T {
     for line in data.split(separator: 10).reversed() {
       guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
         obj["event"] as? String == "result", let r = obj["result"] as? [String: Any]
@@ -63,11 +66,16 @@ enum Antigravity {
         let payload = r["structured_output"] as? [String: Any]
       else { throw AIProblem("Gemini 没有返回完整结果，请检查模型或额度") }
       return try JSONDecoder().decode(
-        Extract.self, from: JSONSerialization.data(withJSONObject: payload))
+        T.self, from: JSONSerialization.data(withJSONObject: payload))
     }
     throw AIProblem("未收到结构化结果，请更新 Antigravity CLI")
   }
   static func run(_ prompt: String, model: String?) throws -> Extract {
+    try runStructured(prompt, model: model, schema: Extract.schema, as: Extract.self)
+  }
+  static func runStructured<T: Decodable>(
+    _ prompt: String, model: String?, schema: String, as type: T.Type
+  ) throws -> T {
     _ = try login()
     let id: String
     if let model, !model.isEmpty {
@@ -85,13 +93,13 @@ enum Antigravity {
     let args = [
       "--model", id, "--input-format", "stream-json", "--output-format", "stream-json",
       "--disable-slash-commands", "--settings", String(decoding: settings, as: UTF8.self),
-      "--print-timeout", "180s", "--json-schema", Extract.schema,
+      "--print-timeout", "180s", "--json-schema", schema,
     ]
-    let message = "仅做文本提取，不调用任何工具，不访问外部资料或文件。只返回匹配 JSON Schema 的内容。\n" + prompt
+    let message = "仅做文本提取与分析，不调用任何工具，不访问外部资料或文件。只返回匹配 JSON Schema 的内容。\n" + prompt
     var input = try JSONSerialization.data(withJSONObject: [
       "event": "user", "message": ["content": message],
     ])
     input.append(10)
-    return try decode(invoke(args, input: input, timeout: 210))
+    return try decodeStructured(invoke(args, input: input, timeout: 210), as: type)
   }
 }
