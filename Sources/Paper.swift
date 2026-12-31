@@ -1285,6 +1285,7 @@ struct MarkdownReport: NSViewRepresentable {
 
 struct PaperView: View {
   @ObservedObject var b: Book
+  @State var calendarOpen = false
   @State var picker = false
   @State var page = CGSize(width: 410, height: 570)
   @State var header: CGFloat = 114
@@ -1323,7 +1324,7 @@ struct PaperView: View {
         } action: {
           header = $0
         }.padding(.horizontal, -23)
-      HStack(spacing: 12) {
+      HStack(spacing: 10) {
         ForEach(0..<5, id: \.self) { i in
           Button(["随记", "待办", "记忆", "汇报", "✦ AI"][i]) { b.tab = i }
             .foregroundColor(b.tab == i ? rust : ink.opacity(0.7))
@@ -1332,6 +1333,11 @@ struct PaperView: View {
             }
         }
         Spacer()
+        Button {
+          calendarOpen.toggle()
+        } label: {
+          Image(systemName: "calendar").frame(width: 18, height: 18)
+        }.help("日历").popover(isPresented: $calendarOpen) { NoteCalendar(b: b) }
         Button {
           NSWorkspace.shared.open(b.root)
         } label: {

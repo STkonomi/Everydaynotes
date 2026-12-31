@@ -3,6 +3,11 @@ import Foundation
 @main @MainActor struct Test {
   static func main() throws {
     try checkAdapters()
+    let leap = NoteMonth(parseDue("2024-02-29")!)
+    precondition(leap.count == 29 && leap.offset == 3)
+    let dec = NoteMonth(parseDue("2026-12-31")!)
+    precondition(dec.offset == 1 && cn("yyyy-MM-dd", dec.move(1)) == "2027-01-01")
+    precondition(NoteMonth(dec.move(1)).move(-1) == dec.first)
     let u = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: u) }
     let md = MarkdownReport.page("| A | B |\n|---|---|\n| **one** | two |")
