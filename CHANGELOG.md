@@ -1,3 +1,14 @@
+# 随心记 1.2.1
+
+- 工具栏新增日历，支持切换月份、返回今天、预览随记和查看当天到期的待办。
+- 从 1.0 升级的用户还可以在 AI 设置中心选择 ChatGPT、Gemini、API 密钥或纯本地模式。
+
+下载 **Everydaynotes-1.2.1-macOS-arm64.zip**，解压后将「随心记.app」拖入应用程序文件夹。升级前先退出旧版并备份桌面的 schedule 文件夹。
+
+适用于 macOS 15 及以上的 Apple Silicon Mac。使用临时签名，未经 Apple 公证。新安装默认纯本地。
+
+[完整使用说明](https://github.com/STkonomi/Everydaynotes/blob/v1.2.1/README.md) · [连接 AI](https://github.com/STkonomi/Everydaynotes/blob/v1.2.1/README.md#连接-ai)
+
 # 随心记 1.2
 
 - 新增 Gemini 账号模式，使用官方 Antigravity CLI 完成登录检测、模型读取与结构化整理。
